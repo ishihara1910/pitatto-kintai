@@ -89,7 +89,8 @@ function calcCost(
 
   const startMins = timeToMins(clockIn);
   let endMins = timeToMins(clockOut);
-  if (endMins <= startMins) endMins += 24 * 60;
+  if (endMins === startMins) return 0;   // 出勤と退勤が同じ時刻は、24時間勤務ではなく、打刻の間違い(0円)
+  if (endMins < startMins) endMins += 24 * 60;
 
   const breakMins = breakMinsBetween(breakStart, breakEnd);
   const workMins = endMins - startMins - breakMins;
@@ -126,7 +127,8 @@ function calcCost(
 function dailyNormalMinutes(clockIn: string, clockOut: string, breakStart?: string | null, breakEnd?: string | null): number {
   const startMins = timeToMins(clockIn);
   let endMins = timeToMins(clockOut);
-  if (endMins <= startMins) endMins += 24 * 60;
+  if (endMins === startMins) return 0;   // 同じ時刻は、打刻の間違い(0分)
+  if (endMins < startMins) endMins += 24 * 60;
   const workMins = Math.max(0, endMins - startMins - breakMinsBetween(breakStart, breakEnd));
   return Math.min(workMins, 8 * 60);
 }
