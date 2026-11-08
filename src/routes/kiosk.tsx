@@ -34,6 +34,9 @@ interface HelpStore {
   name: string;
 }
 
+/** ヘルプの選択肢に出す「本部」(店舗ではない)の印 */
+const HQ_HELP_ID = "__hq__";
+
 /** 出勤中とみなす長さ(出勤から18時間)。サーバーの record_punch と同じ */
 const OPEN_WINDOW_MS = 18 * 60 * 60 * 1000;
 
@@ -166,6 +169,7 @@ function KioskPage() {
   const [loadingHelp, setLoadingHelp] = useState(false);
   const [helpBadge, setHelpBadge] = useState<string | null>(null);
   const [hasHelpStores, setHasHelpStores] = useState(false);
+  const [hasHqStaff, setHasHqStaff] = useState(false);   // 店舗の端末のヘルプに「本部」を出すか(本部の従業員がいるときだけ)
 
   /* ─ ペア店舗への切替（例: ランチ=岩塚スリーバーグ / ディナー=Latanta岩塚）─
      ペアが設定された店舗でだけ、控えめな切替ボタンを出す。切替は保存せず、
@@ -175,6 +179,10 @@ function KioskPage() {
   const storeId = activeStoreId ?? user?.storeId ?? null;
   const switchedToPair = !!activeStoreId && !!pairStore && activeStoreId === pairStore.id;
   const activeStoreName = switchedToPair ? pairStore!.name : user?.storeName;
+  // 本部用の端末(店舗なしのキオスク)。勤怠は店舗ではなく企業に直接ひもづく。打刻は p_store_id=null で行う
+  const isHq = !!user && user.role === "kiosk" && !user.storeId && !!user.enterpriseId;
+  // いまの端末の範囲で絞る(店舗の端末=その店舗、本部の端末=店舗なし+同じ企業)
+  const inScope = (q: any) => (isHq ? q.is("store_id", null).eq("enterprise_id", user!.enterpriseId) : q.eq("store_id", storeId));
 
   /* ─ 顔認証(店舗の設定で「顔認証を使う」をONにした店舗だけ) ─ */
   // 店舗の顔認証の設定。null = 読み込み中(読み込み中は打刻させない)
@@ -230,11 +238,24 @@ function KioskPage() {
 
   // チェーン店(同じ企業内に他店舗がある)場合のみヘルプボタンを表示する。単独店舗では出さない
   useEffect(() => {
-    if (!user?.enterpriseId || !user?.storeId) { setHasHelpStores(false); return; }
-    supabase.from("stores").select("id", { count: "exact", head: true })
-      .eq("enterprise_id", user.enterpriseId)
-      .neq("id", user.storeId)
-      .then(({ count }) => setHasHelpStores((count ?? 0) > 0));
+    if (!user?.enterpriseId) { setHasHelpStores(false); setHasHqStaff(false); return; }
+    let cancelled = false;
+    (async () => {
+      let storesQ = supabase.from("stores").select("id", { count: "exact", head: true }).eq("enterprise_id", user.enterpriseId);
+      if (user.storeId) storesQ = storesQ.neq("id", user.storeId);
+      const { count: storeCount } = await storesQ;
+      let hq = 0;
+      if (user.storeId) {
+        const { count } = await (supabase.from("staff_members").select("id", { count: "exact", head: true }) as any)
+          .eq("enterprise_id", user.enterpriseId).is("store_id", null).eq("status", "active")
+          .not("role", "in", '("admin","owner","kiosk")');
+        hq = count ?? 0;
+      }
+      if (cancelled) return;
+      setHasHqStaff(hq > 0);
+      setHasHelpStores((storeCount ?? 0) > 0 || hq > 0);
+    })();
+    return () => { cancelled = true; };
   }, [user?.enterpriseId, user?.storeId]);
 
   useEffect(() => {
@@ -243,21 +264,21 @@ function KioskPage() {
   }, []);
 
   const loadStaffAndLogs = async () => {
-    if (!storeId) return;
+    if (!storeId && !isHq) return;
     const today = toBusinessDateStr(new Date());
     try {
       const [{ data: members }, { data: logs }] = await Promise.all([
-        supabase.from("staff_members").select("id, name, role, hourly_rate, wage_type, daily_rate, sort_order")
-          .eq("store_id", storeId).eq("status", "active")
+        inScope(supabase.from("staff_members").select("id, name, role, hourly_rate, wage_type, daily_rate, sort_order"))
+          .eq("status", "active")
           .not("role", "in", '("admin","owner","kiosk")')
           .order("sort_order", { ascending: true, nullsFirst: false })
           .order("name"),
-        supabase.from("attendance_logs").select("staff_id, clock_in, clock_out, break_start, break_end")
-          .eq("store_id", storeId).eq("date", today).order("clock_in_recorded_at", { ascending: true }),
+        inScope(supabase.from("attendance_logs").select("staff_id, clock_in, clock_out, break_start, break_end"))
+          .eq("date", today).order("clock_in_recorded_at", { ascending: true }),
       ]);
       // 朝5時をまたいで出勤中の人(前の営業日の出勤で、18時間以内)も「出勤中」と表示する
-      const { data: openLogs } = await supabase.from("attendance_logs").select("staff_id, clock_in, clock_out, break_start, break_end")
-        .eq("store_id", storeId).is("clock_out", null).lt("date", today)
+      const { data: openLogs } = await inScope(supabase.from("attendance_logs").select("staff_id, clock_in, clock_out, break_start, break_end"))
+        .is("clock_out", null).lt("date", today)
         .gt("clock_in_recorded_at", new Date(Date.now() - OPEN_WINDOW_MS).toISOString());
       setStaffList((members || []) as StaffMember[]);
       const logMap: Record<string, { clock_in: string; clock_out: string | null; break_start: string | null; break_end: string | null }> = {};
@@ -280,7 +301,7 @@ function KioskPage() {
 
   useEffect(() => {
     loadStaffAndLogs();
-  }, [storeId]);
+  }, [storeId, isHq]);
 
   useEffect(() => {
     setFaceEnabled(null);
@@ -416,7 +437,7 @@ function KioskPage() {
     // それより前の出勤のまま退勤がない記録は、退勤漏れとして知らせる(今日の出勤は、今までどおりできる)
     const stale = opens.find((r) => !isRecent(r));
     if (stale?.date && stale.clock_in) setStaleOpen({ date: stale.date, clock_in: stale.clock_in });
-    const inActiveStore = rows.filter((r) => r.store_id === storeId && r.clock_out);
+    const inActiveStore = rows.filter((r) => (r.store_id ?? "") === (storeId ?? "") && r.clock_out);
     setTodayLog(open ?? inActiveStore[inActiveStore.length - 1] ?? null);
     setLoading(false);
   };
@@ -427,13 +448,13 @@ function KioskPage() {
     setLoadingHelp(true);
     setShowHelpStoreList(true);
     try {
-      const { data } = await supabase
-        .from("stores")
-        .select("id, name")
-        .eq("enterprise_id", user.enterpriseId)
-        .neq("id", storeId ?? user.storeId)
-        .order("name");
-      setHelpStores((data || []) as HelpStore[]);
+      let q = supabase.from("stores").select("id, name").eq("enterprise_id", user.enterpriseId).order("name");
+      const selfId = storeId || user.storeId;
+      if (selfId) q = q.neq("id", selfId);
+      const { data } = await q;
+      const list = (data || []) as HelpStore[];
+      // 店舗の端末には「本部」も出す(本部の従業員がいるとき)。本部の端末には店舗だけ
+      setHelpStores(!isHq && hasHqStaff ? [{ id: HQ_HELP_ID, name: "本部" }, ...list] : list);
     } catch {
       toast.error("店舗一覧の読み込みに失敗しました");
     } finally {
@@ -448,10 +469,11 @@ function KioskPage() {
     setShowHelpStoreList(false);
     setShowHelpStaffList(true);
     try {
-      const { data: members, error } = await supabase
+      let memberQ: any = supabase
         .from("staff_members")
-        .select("id, name, role, hourly_rate, wage_type, daily_rate, sort_order")
-        .eq("store_id", store.id).eq("status", "active")
+        .select("id, name, role, hourly_rate, wage_type, daily_rate, sort_order");
+      memberQ = store.id === HQ_HELP_ID ? memberQ.is("store_id", null).eq("enterprise_id", user!.enterpriseId) : memberQ.eq("store_id", store.id);
+      const { data: members, error } = await memberQ.eq("status", "active")
         .not("role", "in", '("admin","owner","kiosk")')
         .order("sort_order", { ascending: true, nullsFirst: false })
         .order("name");
@@ -495,13 +517,13 @@ function KioskPage() {
   };
 
   const doPunch = async (action: "in" | "out" | "break_start" | "break_end"): Promise<boolean> => {
-    if (!selectedStaff || !user || !storeId) return false;
+    if (!selectedStaff || !user || (!storeId && !isHq)) return false;
 
     if (action === "in") {
       const { data, error } = await supabase.rpc("record_punch", {
         p_staff_id: selectedStaff.id,
         p_staff_name: selectedStaff.name,
-        p_store_id: storeId,
+        p_store_id: storeId || null,
         p_hourly_rate: selectedStaff.hourly_rate,
         p_action: "in",
       });
@@ -529,7 +551,7 @@ function KioskPage() {
       const { data, error } = await supabase.rpc("record_punch", {
         p_staff_id: selectedStaff.id,
         p_staff_name: selectedStaff.name,
-        p_store_id: todayLog.store_id ?? storeId,
+        p_store_id: (todayLog.store_id ?? storeId) || null,
         p_hourly_rate: selectedStaff.hourly_rate,
         p_action: "break_start",
       });
@@ -552,7 +574,7 @@ function KioskPage() {
       const { data, error } = await supabase.rpc("record_punch", {
         p_staff_id: selectedStaff.id,
         p_staff_name: selectedStaff.name,
-        p_store_id: todayLog.store_id ?? storeId,
+        p_store_id: (todayLog.store_id ?? storeId) || null,
         p_hourly_rate: selectedStaff.hourly_rate,
         p_action: "break_end",
       });
@@ -575,7 +597,7 @@ function KioskPage() {
       const { data, error } = await supabase.rpc("record_punch", {
         p_staff_id: selectedStaff.id,
         p_staff_name: selectedStaff.name,
-        p_store_id: todayLog.store_id ?? storeId,
+        p_store_id: (todayLog.store_id ?? storeId) || null,
         p_hourly_rate: selectedStaff.hourly_rate,
         p_action: "out",
       });
@@ -690,7 +712,7 @@ function KioskPage() {
             >
               <ChevronLeft size={20} />
             </button>
-            <h1 className="text-xl font-bold flex-1">ヘルプ：店舗を選択</h1>
+            <h1 className="text-xl font-bold flex-1">{isHq ? "ヘルプ：店舗を選択" : "ヘルプ：店舗・本部を選択"}</h1>
           </div>
           {loadingHelp ? (
             <div className="text-center py-12 text-muted-foreground">読み込み中...</div>
@@ -906,7 +928,7 @@ function KioskPage() {
                 className="w-full bg-white border-2 border-orange-300 text-orange-600 rounded-2xl py-5 font-bold text-base flex items-center justify-center gap-3 active:scale-[0.98] transition"
               >
                 <HeartHandshake size={22} />
-                ヘルプ（他店舗から応援）
+                {isHq ? "ヘルプ（店舗から応援）" : "ヘルプ（他店舗・本部から応援）"}
               </button>
             )}
             {pairStore && !switchedToPair && (

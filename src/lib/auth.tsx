@@ -120,6 +120,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         .maybeSingle();
       storeName = store?.name ?? "";
       kioskEnabled = store?.kiosk_enabled ?? false;
+    } else if (staff.role === "kiosk" && staff.enterprise_id) {
+      // 本部用の端末(店舗なしのキオスク)。勤怠は店舗ではなく企業に直接ひもづく
+      storeName = "本部";
+      kioskEnabled = true;
     }
 
     const nextUser: User = {
