@@ -948,7 +948,7 @@ function KioskPage() {
       </div>
 
       <div className="max-w-md mx-auto w-full px-6 mt-6 space-y-3 flex-1">
-        {facePanel}
+        {!mealPrompt && facePanel}
         {selectedStaff && !loading && staleOpen && (
           <div className="rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-800">
             <p className="font-bold">前回の退勤が記録されていません</p>
@@ -987,19 +987,17 @@ function KioskPage() {
           </>
         ) : mealPrompt ? (
           <div className="text-center" role="group" aria-label="まかない有無">
-            <div className="bg-muted rounded-2xl py-6 px-4 mb-4">
-              <p className="text-xl font-bold text-foreground">まかない有無</p>
-            </div>
+            <p className="text-lg font-bold text-foreground mb-3">まかない有無</p>
             <div className="grid grid-cols-2 gap-3">
               <button
                 onClick={() => answerMeal(true)} disabled={mealBusy}
-                className="bg-gradient-primary text-primary-foreground rounded-2xl py-8 font-bold text-2xl active:scale-[0.98] transition shadow-lg disabled:opacity-35 disabled:shadow-none"
+                className="bg-gradient-primary text-primary-foreground rounded-2xl py-5 font-bold text-xl active:scale-[0.98] transition shadow-lg disabled:opacity-35 disabled:shadow-none"
               >
                 あり
               </button>
               <button
                 onClick={() => answerMeal(false)} disabled={mealBusy}
-                className="bg-white border-2 border-border text-foreground rounded-2xl py-8 font-bold text-2xl active:scale-[0.98] transition disabled:opacity-35"
+                className="bg-white border-2 border-border text-foreground rounded-2xl py-5 font-bold text-xl active:scale-[0.98] transition disabled:opacity-35"
               >
                 なし
               </button>
