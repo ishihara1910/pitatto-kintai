@@ -199,6 +199,9 @@ function KioskPage() {
   // 打刻した直後の3秒の表示中は、もう一度押せないようにする
   const [punchLocked, setPunchLocked] = useState(false);
   const punchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // まかない有無の確認(店舗の設定「まかない有無の確認」のタイミングで、打刻のあとに「あり/なし」を聞く)。金額は、この画面には出さない
+  const [mealPrompt, setMealPrompt] = useState<{ logId: string } | null>(null);
+  const [mealBusy, setMealBusy] = useState(false);
   // いま選んでいる従業員(顔の確認の結果が遅れて返ったとき、別の人の画面を上書きしないため)
   const selectedIdRef = useRef<string | null>(null);
   const [selectSeq, setSelectSeq] = useState(0);   // 同じ人を選び直したときも、顔の確認をやり直すため
@@ -364,6 +367,8 @@ function KioskPage() {
     setHelpBadge(null);
     setFaceStatus(null);
     setFaceScreen(null);
+    setMealPrompt(null);
+    setMealBusy(false);
   };
 
   // 顔認証ONの店舗: 登録済みなら「顔認証をする」、未登録なら「顔を登録する」を出す
@@ -402,6 +407,7 @@ function KioskPage() {
     if (punchTimer.current) { clearTimeout(punchTimer.current); punchTimer.current = null; }
     setPunchLocked(false);
     selectedIdRef.current = staff.id;
+    setMealPrompt(null);
     setFaceScreen(null);
     setFaceStatus(null);   // 顔認証ONなら、上の useEffect が確認を始める
     setSelectSeq((n) => n + 1);
@@ -516,6 +522,42 @@ function KioskPage() {
     }
   };
 
+  // その打刻をした店舗の設定が、いまの打刻(出勤/休憩開始/退勤)で聞く設定なら、まかない有無の確認を出す。設定が読めないときは、聞かない
+  const MEAL_TIMING_ACTION: Record<string, string> = { clock_in: "in", break_start: "break_start", clock_out: "out" };
+  const maybeAskMeal = async (row: AttendanceLog, action: "in" | "break_start" | "out"): Promise<boolean> => {
+    const sid = row.store_id ?? storeId;
+    if (!sid) return false;
+    try {
+      const { data, error } = await supabase.from("stores").select("meal_check_timing").eq("id", sid).maybeSingle();
+      if (error) return false;
+      const timing = String((data as any)?.meal_check_timing ?? "none");
+      if (MEAL_TIMING_ACTION[timing] !== action) return false;
+      setMealPrompt({ logId: row.id });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const answerMeal = async (taken: boolean) => {
+    if (!mealPrompt || mealBusy) return;
+    setMealBusy(true);
+    const { error } = await (supabase as any).rpc("record_meal", { p_log_id: mealPrompt.logId, p_taken: taken });
+    setMealBusy(false);
+    if (error) { toast.error(`まかないの記録に失敗しました: ${error.message ?? ""}`); return; }
+    toast.success(`まかない: ${taken ? "あり" : "なし"}`);
+    resetToTop();
+    loadStaffAndLogs();
+  };
+
+  // 答えないまま30秒たったら、トップ画面に戻す(「未回答」として、店長に確認が出る。食べていない扱いにはしない)
+  useEffect(() => {
+    if (!mealPrompt) return;
+    const id = setTimeout(() => { resetToTop(); loadStaffAndLogs(); }, 30_000);
+    return () => clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mealPrompt]);
+
   const doPunch = async (action: "in" | "out" | "break_start" | "break_end"): Promise<boolean> => {
     if (!selectedStaff || !user || (!storeId && !isHq)) return false;
 
@@ -534,6 +576,7 @@ function KioskPage() {
       await flagFacePending(row.id);
       setTodayLog(row);
       setPunchLocked(true);
+      if (await maybeAskMeal(row, "in")) return true;
       punchTimer.current = setTimeout(() => {
         punchTimer.current = null;
         resetToTop();
@@ -562,6 +605,7 @@ function KioskPage() {
       await flagFacePending(row.id);
       setTodayLog(row);
       setPunchLocked(true);
+      if (await maybeAskMeal(row, "break_start")) return true;
       punchTimer.current = setTimeout(() => {
         punchTimer.current = null;
         resetToTop();
@@ -622,6 +666,7 @@ function KioskPage() {
       await flagFacePending(row.id);
       setTodayLog(row);
       setPunchLocked(true);
+      if (await maybeAskMeal(row, "out")) return true;
       punchTimer.current = setTimeout(() => {
         punchTimer.current = null;
         resetToTop();
@@ -940,6 +985,26 @@ function KioskPage() {
               </button>
             )}
           </>
+        ) : mealPrompt ? (
+          <div className="text-center" role="group" aria-label="まかない有無">
+            <div className="bg-muted rounded-2xl py-6 px-4 mb-4">
+              <p className="text-xl font-bold text-foreground">まかない有無</p>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <button
+                onClick={() => answerMeal(true)} disabled={mealBusy}
+                className="bg-gradient-primary text-primary-foreground rounded-2xl py-8 font-bold text-2xl active:scale-[0.98] transition shadow-lg disabled:opacity-35 disabled:shadow-none"
+              >
+                あり
+              </button>
+              <button
+                onClick={() => answerMeal(false)} disabled={mealBusy}
+                className="bg-white border-2 border-border text-foreground rounded-2xl py-8 font-bold text-2xl active:scale-[0.98] transition disabled:opacity-35"
+              >
+                なし
+              </button>
+            </div>
+          </div>
         ) : loading ? (
           <div className="text-center py-8 text-muted-foreground">読み込み中...</div>
         ) : loadFailed ? (
