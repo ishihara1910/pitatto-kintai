@@ -199,8 +199,8 @@ function KioskPage() {
   // 打刻した直後の3秒の表示中は、もう一度押せないようにする
   const [punchLocked, setPunchLocked] = useState(false);
   const punchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // まかない有無の確認(店舗の設定「まかない有無の確認」のタイミングで、打刻のあとに「あり/なし」を聞く)。金額は、この画面には出さない
-  const [mealPrompt, setMealPrompt] = useState<{ logId: string } | null>(null);
+  // まかない有無の確認(店舗の設定「まかない有無の確認」のタイミングの打刻で、打刻の前に「あり/なし」を聞く。選ぶまで打刻しない)。金額は、この画面には出さない
+  const [mealPrompt, setMealPrompt] = useState<{ action: "in" | "break_start" | "out" } | null>(null);
   const [mealBusy, setMealBusy] = useState(false);
   // いま選んでいる従業員(顔の確認の結果が遅れて返ったとき、別の人の画面を上書きしないため)
   const selectedIdRef = useRef<string | null>(null);
@@ -515,6 +515,14 @@ function KioskPage() {
     submittingRef.current = true;
     setPunchLocked(true);
     try {
+      // まかない有無の確認が必要な打刻は、先に「あり/なし」を聞く。選ぶまで、打刻しない(打刻は、選んだあとに記録する)
+      if (action !== "break_end") {
+        const willPunch = action === "in" || (action === "out" && !!todayLog) || (action === "break_start" && !!todayLog && !todayLog.break_start);
+        if (willPunch && (await needsMeal(action))) {
+          setMealPrompt({ action });
+          return;   // 打刻はまだしない。ボタンは、選ぶまで押せないまま(画面は「あり/なし」に切り替わる)
+        }
+      }
       const ok = await doPunch(action);
       if (!ok) setPunchLocked(false);   // 失敗・何もしなかったときは、もう一度押せるように戻す
     } finally {
@@ -522,35 +530,44 @@ function KioskPage() {
     }
   };
 
-  // その打刻をした店舗の設定が、いまの打刻(出勤/休憩開始/退勤)で聞く設定なら、まかない有無の確認を出す。設定が読めないときは、聞かない
+  // その打刻をする店舗の設定が、いまの打刻(出勤/休憩開始/退勤)で聞く設定なら true。設定が読めないときは、聞かない(打刻を止めない)
   const MEAL_TIMING_ACTION: Record<string, string> = { clock_in: "in", break_start: "break_start", clock_out: "out" };
-  const maybeAskMeal = async (row: AttendanceLog, action: "in" | "break_start" | "out"): Promise<boolean> => {
-    const sid = row.store_id ?? storeId;
+  const needsMeal = async (action: "in" | "break_start" | "out"): Promise<boolean> => {
+    const sid = (action === "in" ? storeId : (todayLog?.store_id ?? storeId)) || null;
     if (!sid) return false;
     try {
       const { data, error } = await supabase.from("stores").select("meal_check_timing").eq("id", sid).maybeSingle();
       if (error) return false;
       const timing = String((data as any)?.meal_check_timing ?? "none");
-      if (MEAL_TIMING_ACTION[timing] !== action) return false;
-      setMealPrompt({ logId: row.id });
-      return true;
+      return MEAL_TIMING_ACTION[timing] === action;
     } catch {
       return false;
     }
   };
 
-  const answerMeal = async (taken: boolean) => {
-    if (!mealPrompt || mealBusy) return;
-    setMealBusy(true);
-    const { error } = await (supabase as any).rpc("record_meal", { p_log_id: mealPrompt.logId, p_taken: taken });
-    setMealBusy(false);
-    if (error) { toast.error(`まかないの記録に失敗しました: ${error.message ?? ""}`); return; }
+  // 打刻の直後に、選んだ「あり/なし」を記録する(打刻は記録済み。ここだけ失敗したときは、「未回答」として店長に確認が出る)
+  const saveMeal = async (row: AttendanceLog, taken: boolean | undefined) => {
+    if (taken === undefined) return;
+    const { error } = await (supabase as any).rpc("record_meal", { p_log_id: row.id, p_taken: taken });
+    if (error) { toast.error(`まかないの記録に失敗しました。店長に伝えてください: ${error.message ?? ""}`); return; }
     toast.success(`まかない: ${taken ? "あり" : "なし"}`);
-    resetToTop();
-    loadStaffAndLogs();
   };
 
-  // 答えないまま30秒たったら、トップ画面に戻す(「未回答」として、店長に確認が出る。食べていない扱いにはしない)
+  // 「あり/なし」を選んだら、そのあとで、打刻を記録する。打刻に失敗したときは、画面はそのまま(もう一度選べる)
+  const answerMeal = async (taken: boolean) => {
+    if (!mealPrompt || mealBusy || submittingRef.current) return;
+    submittingRef.current = true;
+    setMealBusy(true);
+    try {
+      const ok = await doPunch(mealPrompt.action, taken);
+      if (ok) setMealPrompt(null);   // 打刻できた。「打刻しました」の表示から、3秒でトップに戻る
+    } finally {
+      setMealBusy(false);
+      submittingRef.current = false;
+    }
+  };
+
+  // 答えないまま30秒たったら、打刻しないで、トップ画面に戻す(「あり/なし」を選ぶまで、打刻は記録されない)
   useEffect(() => {
     if (!mealPrompt) return;
     const id = setTimeout(() => { resetToTop(); loadStaffAndLogs(); }, 30_000);
@@ -558,7 +575,8 @@ function KioskPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mealPrompt]);
 
-  const doPunch = async (action: "in" | "out" | "break_start" | "break_end"): Promise<boolean> => {
+  // mealAnswer: まかない有無を先に聞いた打刻のときだけ、選んだ「あり/なし」(打刻の直後に記録する)
+  const doPunch = async (action: "in" | "out" | "break_start" | "break_end", mealAnswer?: boolean): Promise<boolean> => {
     if (!selectedStaff || !user || (!storeId && !isHq)) return false;
 
     if (action === "in") {
@@ -576,7 +594,7 @@ function KioskPage() {
       await flagFacePending(row.id);
       setTodayLog(row);
       setPunchLocked(true);
-      if (await maybeAskMeal(row, "in")) return true;
+      await saveMeal(row, mealAnswer);
       punchTimer.current = setTimeout(() => {
         punchTimer.current = null;
         resetToTop();
@@ -605,7 +623,7 @@ function KioskPage() {
       await flagFacePending(row.id);
       setTodayLog(row);
       setPunchLocked(true);
-      if (await maybeAskMeal(row, "break_start")) return true;
+      await saveMeal(row, mealAnswer);
       punchTimer.current = setTimeout(() => {
         punchTimer.current = null;
         resetToTop();
@@ -666,7 +684,7 @@ function KioskPage() {
       await flagFacePending(row.id);
       setTodayLog(row);
       setPunchLocked(true);
-      if (await maybeAskMeal(row, "out")) return true;
+      await saveMeal(row, mealAnswer);
       punchTimer.current = setTimeout(() => {
         punchTimer.current = null;
         resetToTop();
@@ -987,7 +1005,10 @@ function KioskPage() {
           </>
         ) : mealPrompt ? (
           <div className="text-center" role="group" aria-label="まかない有無">
-            <p className="text-lg font-bold text-foreground mb-3">まかない有無</p>
+            <p className="text-lg font-bold text-foreground">まかない有無</p>
+            <p className="text-xs text-muted-foreground mt-1 mb-3">
+              選ぶと、{mealPrompt.action === "out" ? "退勤" : mealPrompt.action === "in" ? "出勤" : "休憩開始"}が完了します
+            </p>
             <div className="grid grid-cols-2 gap-3">
               <button
                 onClick={() => answerMeal(true)} disabled={mealBusy}
