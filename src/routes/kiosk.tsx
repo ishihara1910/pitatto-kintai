@@ -27,6 +27,7 @@ interface StaffMember {
   wage_type: string | null;
   daily_rate: number | null;
   sort_order: number | null;
+  store_id?: string | null;   // 所属店舗(本部の所属はnull)。まかないの確認は、所属店舗の設定で決める
 }
 
 interface HelpStore {
@@ -187,6 +188,8 @@ function KioskPage() {
   /* ─ 顔認証(店舗の設定で「顔認証を使う」をONにした店舗だけ) ─ */
   // 店舗の顔認証の設定。null = 読み込み中(読み込み中は打刻させない)
   const [faceEnabled, setFaceEnabled] = useState<boolean | null>(null);
+  // 選んだ従業員の所属(店舗または本部)の顔認証の設定。所属で顔認証ONなら、この端末の設定がOFFでも、顔認証をする(所属で登録した顔データを使う)。null=確認中
+  const [homeFace, setHomeFace] = useState<{ staffId: string; on: boolean } | null>(null);
   const [faceRegistered, setFaceRegistered] = useState<Set<string>>(new Set());
   // 選んだ従業員の顔認証の状態。ONの店舗では、ok か pending になるまで打刻のボタンを押せない
   //  checking=登録状況を確認中 / need-verify=顔認証が必要 / need-enroll=顔の登録が必要
@@ -194,7 +197,11 @@ function KioskPage() {
   const [faceStatus, setFaceStatus] = useState<{ staffId: string; status: "checking" | "need-verify" | "need-enroll" | "ok" | "pending" } | null>(null);
   // 画面いっぱいのカメラ(顔認証・顔の登録)を開いているか
   const [faceScreen, setFaceScreen] = useState<"verify" | "enroll" | null>(null);
-  const currentFace = faceEnabled && selectedStaff && faceStatus?.staffId === selectedStaff.id ? faceStatus.status : null;
+  const homeFaceOn = selectedStaff && homeFace?.staffId === selectedStaff.id ? homeFace.on : null;
+  // この人に顔認証が必要か(この端末の設定、または、この人の所属の設定がON)。確認中は、打刻させない
+  const faceOn = faceEnabled === true || homeFaceOn === true;
+  const faceUnknown = faceEnabled === null || (!!selectedStaff && faceEnabled === false && homeFaceOn === null);
+  const currentFace = faceOn && selectedStaff && faceStatus?.staffId === selectedStaff.id ? faceStatus.status : null;
   const facePending = currentFace === "pending";
   // 打刻した直後の3秒の表示中は、もう一度押せないようにする
   const [punchLocked, setPunchLocked] = useState(false);
@@ -205,7 +212,7 @@ function KioskPage() {
   // いま選んでいる従業員(顔の確認の結果が遅れて返ったとき、別の人の画面を上書きしないため)
   const selectedIdRef = useRef<string | null>(null);
   const [selectSeq, setSelectSeq] = useState(0);   // 同じ人を選び直したときも、顔の確認をやり直すため
-  const canPunch = !punchLocked && (faceEnabled === false || currentFace === "ok" || currentFace === "pending");
+  const canPunch = !punchLocked && !faceUnknown && (!faceOn || currentFace === "ok" || currentFace === "pending");
 
   useEffect(() => {
     if (user && user.role !== 'kiosk') {
@@ -271,7 +278,7 @@ function KioskPage() {
     const today = toBusinessDateStr(new Date());
     try {
       const [{ data: members }, { data: logs }] = await Promise.all([
-        inScope(supabase.from("staff_members").select("id, name, role, hourly_rate, wage_type, daily_rate, sort_order"))
+        inScope(supabase.from("staff_members").select("id, name, role, hourly_rate, wage_type, daily_rate, sort_order, store_id"))
           .eq("status", "active")
           .not("role", "in", '("admin","owner","kiosk")')
           .order("sort_order", { ascending: true, nullsFirst: false })
@@ -308,12 +315,30 @@ function KioskPage() {
 
   useEffect(() => {
     setFaceEnabled(null);
-    if (!storeId) { setFaceEnabled(false); return; }
     let cancelled = false;
+    if (!storeId) {
+      if (!isHq) { setFaceEnabled(false); return; }
+      callFaceAuth<{ station: boolean }>({ action: "policy" })
+        .then((r) => { if (!cancelled) setFaceEnabled(!!r.station); })
+        .catch(() => { if (!cancelled) setFaceEnabled(false); });
+      return () => { cancelled = true; };
+    }
     supabase.from("stores").select("face_auth_enabled").eq("id", storeId).maybeSingle()
       .then(({ data }) => { if (!cancelled) setFaceEnabled(!!(data as any)?.face_auth_enabled); });
     return () => { cancelled = true; };
-  }, [storeId]);
+  }, [storeId, isHq]);
+
+  // 選んだ従業員の所属の顔認証の設定を、サーバーで確認する(この端末の設定がOFFのときだけ。ONなら、確認は要らない)。
+  // 確認できないときは、これまでどおり顔認証なしで進める(打刻を止めない)
+  useEffect(() => {
+    if (!selectedStaff || faceEnabled !== false) return;
+    const sid = selectedStaff.id;
+    let cancelled = false;
+    callFaceAuth<{ home: boolean }>({ action: "policy", staff_id: sid })
+      .then((r) => { if (!cancelled) setHomeFace({ staffId: sid, on: !!r.home }); })
+      .catch(() => { if (!cancelled) setHomeFace({ staffId: sid, on: false }); });
+    return () => { cancelled = true; };
+  }, [selectedStaff?.id, selectSeq, faceEnabled]);
 
   // 顔データのある従業員を確認する(顔データそのものは端末に来ない。登録済みかどうかだけ分かる)
   useEffect(() => {
@@ -398,9 +423,9 @@ function KioskPage() {
 
   // 顔認証ONの店舗で、人を選んだら確認を始める(店舗の設定を読み込む前に選んだ場合も、読み込み後に始める)
   useEffect(() => {
-    if (faceEnabled && selectedStaff && faceStatus?.staffId !== selectedStaff.id) checkFaceStatus(selectedStaff);
+    if (faceOn && selectedStaff && faceStatus?.staffId !== selectedStaff.id) checkFaceStatus(selectedStaff);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [faceEnabled, selectedStaff?.id, selectSeq]);
+  }, [faceOn, selectedStaff?.id, selectSeq]);
 
   const selectStaff = async (staff: StaffMember, helpStoreName?: string) => {
     // 前の人の打刻のあとの3秒のタイマーが、この人の画面を閉じないように取り消す
@@ -410,6 +435,7 @@ function KioskPage() {
     setMealPrompt(null);
     setFaceScreen(null);
     setFaceStatus(null);   // 顔認証ONなら、上の useEffect が確認を始める
+    setHomeFace(null);     // 所属の顔認証の設定も、選び直すたびに確認する
     setSelectSeq((n) => n + 1);
     setSelectedStaff(staff);
     setHelpBadge(helpStoreName ?? null);
@@ -477,7 +503,7 @@ function KioskPage() {
     try {
       let memberQ: any = supabase
         .from("staff_members")
-        .select("id, name, role, hourly_rate, wage_type, daily_rate, sort_order");
+        .select("id, name, role, hourly_rate, wage_type, daily_rate, sort_order, store_id");
       memberQ = store.id === HQ_HELP_ID ? memberQ.is("store_id", null).eq("enterprise_id", user!.enterpriseId) : memberQ.eq("store_id", store.id);
       const { data: members, error } = await memberQ.eq("status", "active")
         .not("role", "in", '("admin","owner","kiosk")')
@@ -530,10 +556,12 @@ function KioskPage() {
     }
   };
 
-  // その打刻をする店舗の設定が、いまの打刻(出勤/休憩開始/退勤)で聞く設定なら true。設定が読めないときは、聞かない(打刻を止めない)
+  // その人の所属店舗の設定が、いまの打刻(出勤/休憩開始/退勤)で聞く設定なら true。設定が読めないときは、聞かない(打刻を止めない)
   const MEAL_TIMING_ACTION: Record<string, string> = { clock_in: "in", break_start: "break_start", clock_out: "out" };
   const needsMeal = async (action: "in" | "break_start" | "out"): Promise<boolean> => {
-    const sid = (action === "in" ? storeId : (todayLog?.store_id ?? storeId)) || null;
+    // 所属店舗の設定で決める(ヘルプ先の設定ではない)。所属が本部(店舗なし)の人は、確認しない。所属が分からない一覧のときだけ、従来どおり打刻する店舗の設定
+    const home = selectedStaff ? selectedStaff.store_id : undefined;
+    const sid = (home !== undefined ? home : (action === "in" ? storeId : (todayLog?.store_id ?? storeId))) || null;
     if (!sid) return false;
     try {
       const { data, error } = await supabase.from("stores").select("meal_check_timing").eq("id", sid).maybeSingle();
@@ -710,7 +738,7 @@ function KioskPage() {
   }, [selectedStaff, currentFace, faceScreen]);
 
   // 打刻の画面の上に出す、顔認証の欄(顔認証ONの店舗だけ)
-  const facePanel = selectedStaff && !loading && faceEnabled === null ? (
+  const facePanel = selectedStaff && !loading && faceUnknown ? (
     <div className="text-center py-4 text-muted-foreground text-sm">店舗の設定を確認しています…</div>
   ) : selectedStaff && !loading && currentFace ? (
     currentFace === "ok" ? (
