@@ -10,6 +10,10 @@ export const Route = createFileRoute("/kiosk-login")({
 
 const STORAGE_KEY = "kiosk_saved_credentials";
 
+// 独自ドメインへの移行のお知らせ(2026-12)。古いVercelのアドレスで開いたときだけ出す。
+const OLD_APP_HOST = "dishboard-kiosk.vercel.app";
+const NEW_APP_URL = "https://kintai.dish-board.com";
+
 function KioskLoginPage() {
   const { login, logout, user } = useAuth();
   const navigate = useNavigate();
@@ -18,6 +22,15 @@ function KioskLoginPage() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [saveCredentials, setSaveCredentials] = useState(false);
+  const [showMoveNotice, setShowMoveNotice] = useState(false);
+
+  // 画面の初回描画とずれないよう、ブラウザで開いてから判定する(開発中は ?showMove=1 でも出る)
+  useEffect(() => {
+    setShowMoveNotice(
+      window.location.hostname === OLD_APP_HOST ||
+        (import.meta.env.DEV && new URLSearchParams(window.location.search).has("showMove")),
+    );
+  }, []);
 
   useEffect(() => {
     if (user?.role === "kiosk") navigate({ to: "/kiosk" });
@@ -77,6 +90,19 @@ function KioskLoginPage() {
             ピタッと<span className="text-primary">勤怠</span>
           </h1>
         </div>
+
+        {showMoveNotice && (
+          <div className="mb-4 rounded-2xl border border-primary/40 bg-primary/10 px-4 py-3 text-center">
+            <p className="text-sm font-bold text-foreground">新しいURLに変わりました</p>
+            <a
+              href={NEW_APP_URL}
+              className="block text-lg font-bold text-primary underline underline-offset-2 mt-1 break-all"
+            >
+              kintai.dish-board.com
+            </a>
+            <p className="text-xs text-muted-foreground mt-1">ブックマークの変更をお願いします</p>
+          </div>
+        )}
 
         <form onSubmit={onSubmit} className="space-y-4 bg-surface rounded-3xl shadow-card p-6 border border-border">
           <div>
