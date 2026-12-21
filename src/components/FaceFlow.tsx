@@ -270,6 +270,11 @@ function EnrollConsent({ staffName, onAgree, onCancel, onTimeout }: {
           <Camera size={36} className="mx-auto text-orange-500" />
           <p className="text-lg font-bold text-foreground">打刻用の顔認証写真の撮影を始めます。よろしいですか？</p>
           <p className="text-sm text-muted-foreground">（店舗での打刻にのみ使用します）</p>
+          <p className="text-xs text-muted-foreground">
+            顔の特徴量の取扱いは、
+            <a href="https://app.dish-board.com/privacy" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2">プライバシーポリシー</a>
+            をご覧ください。
+          </p>
           <p className="text-sm font-bold text-foreground pt-2">
             撮影のボタンはありません。<br />カメラの枠に顔を合わせると、自動で3回撮影します。
           </p>
